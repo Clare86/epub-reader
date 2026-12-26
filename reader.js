@@ -181,6 +181,16 @@ async function migrateKeys(book) {
   }
 }
 
+// In a book whose files are divided into chapters, places saved by earlier
+// versions count paragraphs through the whole file. Converted ones, and new
+// ones, are marked with split.
+async function convertPlaces(book, data) {
+  if (!book.split) return;
+  for (const place of [data.pos, ...data.bookmarks]) {
+    if (place && !place.split) Object.assign(place, await book.fromFilePosition(place), { split: true });
+  }
+}
+
 async function openFile(file, name) {
   showError('');
   let book;
@@ -203,6 +213,7 @@ async function openFile(file, name) {
   state.data = Object.assign({ bookmarks: [], pos: null }, lsGet(LS_BOOK + book.key, {}),
     { title: book.meta.title, author, opened: Date.now(), fileName: name || file.name || '' });
   delete state.data.hidden;
+  await convertPlaces(book, state.data);
   persistBook();
 
   settings.lastKey = book.key;
@@ -312,6 +323,7 @@ async function importData(file) {
     if (!incoming || typeof incoming !== 'object') continue;
     const current = state.book && state.book.key === key;
     const merged = mergeBook(current ? state.data : lsGet(LS_BOOK + key, null), incoming);
+    if (current) await convertPlaces(state.book, merged);
     lsSet(LS_BOOK + key, merged);
     if (current) { state.data = merged; renderBookmarks(); }
     books++;
@@ -634,6 +646,7 @@ function savePosition() {
   if (!state.book || !state.pos) return;
   const { ch, p, pct } = state.pos;
   state.data.pos = { ch, p, pct, at: Date.now() };
+  if (state.book.split) state.data.pos.split = true;
   persistBook();
 }
 
@@ -664,6 +677,7 @@ function addBookmark(name) {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     name: (name || '').trim() || chTitle,
     ch: pos.ch, p: pos.p, snippet, created: Date.now(),
+    ...(state.book.split && { split: true }),
   });
   state.data.bookmarks.sort((a, b) => a.ch - b.ch || a.p - b.p);
   persistBook();

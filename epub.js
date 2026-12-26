@@ -21,6 +21,9 @@ const STRIP_TAGS = new Set(['script', 'style', 'link', 'meta', 'iframe', 'object
 // Attributes that make the browser fetch a URL on their own (no click needed).
 const REMOTE_ATTRS = new Set(['src', 'poster', 'background', 'data', 'srcdoc', 'ping']);
 
+// A chapter never starts part-way through one of these.
+const WHOLE_BLOCKS = 'p,h1,h2,h3,h4,h5,h6,ul,ol,dl,table,figure,pre,blockquote,svg';
+
 // Elements that count as a "paragraph" for saving reading position.
 const POS_SELECTOR = 'p,h1,h2,h3,h4,h5,h6,li,blockquote:not(:has(p)),pre,hr,img,svg,table,dt,dd,div:not(:has(p,div,h1,h2,h3,h4,h5,h6,blockquote,ul,ol,table))';
 
@@ -148,9 +151,11 @@ class EpubBook {
   constructor(zip) {
     this.zip = zip;
     this.meta = {};
-    this.spine = [];          // [{path, title}]
+    this.spine = [];          // [{path, title}], plus section when a file holds several chapters
     this.toc = [];            // [{label, path, frag, spineIndex, children}]
     this._spineByPath = new Map();
+    this.split = false;       // true when any file was divided into chapters
+    this._splitFiles = new Map(); // path -> {body, starts, ids}, for divided files
     this._htmlCache = new Map();
     this._imageUrls = new Map();
   }
@@ -228,6 +233,8 @@ class EpubBook {
       try { this.toc = await this._parseNcx(ncxHref); } catch (e) { console.warn('NCX parse failed', e); }
     }
 
+    await this._splitByToc();
+
     // Give every spine item a title, from the TOC or its own <title>/heading.
     const walk = (items) => {
       for (const t of items) {
@@ -243,6 +250,107 @@ class EpubBook {
     // the previous TOC entry (calibre often splits long chapters into files).
     let prev = '';
     this.spine.forEach((s) => { if (!s.title) s.title = prev || 'Front matter'; prev = s.title; });
+  }
+
+  // Some books (Google Docs exports, for one) put the whole story in one file
+  // and only mark the chapters in the table of contents, as links to places
+  // inside it. Divide such files so each chapter gets its own spine item.
+  // In a book with several files, entries nested under another entry for the
+  // same file are sections of a chapter, so they don't divide it.
+  async _splitByToc() {
+    const targets = new Map(); // path -> Set of fragments
+    const collect = (items, parentPath) => {
+      for (const t of items) {
+        const nested = t.path === parentPath && this.spine.length > 1;
+        if (t.spineIndex >= 0 && t.frag && !nested) {
+          if (!targets.has(t.path)) targets.set(t.path, new Set());
+          targets.get(t.path).add(t.frag);
+        }
+        collect(t.children, t.path);
+      }
+    };
+    collect(this.toc, null);
+
+    for (const [path, frags] of targets) {
+      if (frags.size < 2) continue;
+      const file = this._findSections(parseXml(await this.zip.text(path)), frags);
+      if (file) this._splitFiles.set(path, file);
+    }
+    if (!this._splitFiles.size) return;
+
+    this.split = true;
+    this._fileSpine = this.spine; // one item per file, as positions used to be saved
+    this.spine = [];
+    this._spineByPath.clear();
+    for (const s of this._fileSpine) {
+      if (!this._spineByPath.has(s.path)) this._spineByPath.set(s.path, this.spine.length);
+      s.first = this.spine.length;
+      const file = this._splitFiles.get(s.path);
+      if (!file) { this.spine.push(s); continue; }
+      file.starts.forEach((_, section) => this.spine.push({ path: s.path, title: '', section }));
+    }
+    const relink = (items) => {
+      for (const t of items) {
+        if (t.spineIndex >= 0) t.spineIndex = this.spineIndexOf(t.path, t.frag);
+        relink(t.children);
+      }
+    };
+    relink(this.toc);
+  }
+
+  // Finds where each chapter starts in a file. Returns {body, starts, ids}:
+  // the first node of each section (null for the top of the file) and the
+  // section each id is in; or null if there's only one section.
+  _findSections(doc, frags) {
+    const body = doc.body || doc.getElementsByTagName('body')[0];
+    if (!body) return null;
+    const hasContent = (node) => cleanText(node.textContent) !== ''
+      || (node.nodeType === 1 && (/^(img|svg|image)$/.test(node.localName) || !!node.querySelector('img,svg')));
+    const contentBefore = (node) => {
+      for (let n = node.previousSibling; n; n = n.previousSibling) if (n.nodeType !== 8 && hasContent(n)) return true;
+      return false;
+    };
+    const all = Array.from(body.getElementsByTagName('*'));
+    const idsOf = (el) => [el.getAttribute('id'), el.localName === 'a' && el.getAttribute('name')].filter(Boolean);
+    const marks = new Set();
+    for (let el of all) {
+      if (!idsOf(el).some(id => frags.has(id))) continue;
+      for (let up = el.parentElement; up && up !== body; up = up.parentElement) if (up.matches(WHOLE_BLOCKS)) el = up;
+      // Take in any wrappers that start with this element.
+      while (el.parentNode !== body && !contentBefore(el)) el = el.parentNode;
+      marks.add(el);
+    }
+    const starts = [null];
+    const ids = new Map();
+    let content = false;
+    for (const el of all) {
+      if (marks.has(el)) {
+        // Nothing but blank space above the first chapter: start it at the top.
+        if (starts.length === 1 && !content) {
+          let top = true;
+          for (let n = el; n !== body; n = n.parentNode) if (contentBefore(n)) { top = false; break; }
+          if (!top) starts.push(el);
+          content = true;
+        } else starts.push(el);
+      }
+      for (const id of idsOf(el)) if (!ids.has(id)) ids.set(id, starts.length - 1);
+    }
+    return starts.length > 1 ? { body, starts, ids } : null;
+  }
+
+  // A place saved before its file was divided: {ch: file, p: paragraph in the
+  // file}. Returns the same place as {ch, p} in the divided book.
+  async fromFilePosition({ ch, p }) {
+    const file = this._fileSpine[ch];
+    if (!file) return { ch: 0, p: 0 };
+    const count = this._splitFiles.has(file.path) ? this._splitFiles.get(file.path).starts.length : 1;
+    let i = file.first;
+    for (const end = file.first + count - 1; i < end; i++) {
+      const { paragraphs } = await this.chapterHtml(i);
+      if (p < paragraphs) break;
+      p -= paragraphs;
+    }
+    return { ch: i, p };
   }
 
   _tocEntry(label, base, href) {
@@ -376,8 +484,11 @@ class EpubBook {
     return this._manifest.get(id.replace(/^id\./, '')) || null;
   }
 
-  spineIndexOf(path) {
-    return this._spineByPath.has(path) ? this._spineByPath.get(path) : -1;
+  // The spine item for a file, or for the place frag names in it.
+  spineIndexOf(path, frag) {
+    if (!this._spineByPath.has(path)) return -1;
+    const file = this._splitFiles.get(path);
+    return this._spineByPath.get(path) + ((file && file.ids.get(frag)) || 0);
   }
 
   async _imageUrl(path) {
@@ -400,11 +511,20 @@ class EpubBook {
   }
 
   async _buildChapter(i) {
-    const path = this.spine[i].path;
-    const doc = parseXml(await this.zip.text(path));
-    const body = doc.body || doc.getElementsByTagName('body')[0] || doc.documentElement;
+    const { path, section } = this.spine[i];
     const root = document.createElement('div');
-    for (const node of Array.from(body.childNodes)) root.appendChild(document.importNode(node, true));
+    if (section != null) {
+      const { body, starts } = this._splitFiles.get(path);
+      const range = body.ownerDocument.createRange();
+      range.selectNodeContents(body);
+      if (starts[section]) range.setStartBefore(starts[section]);
+      if (starts[section + 1]) range.setEndBefore(starts[section + 1]);
+      root.appendChild(document.importNode(range.cloneContents(), true));
+    } else {
+      const doc = parseXml(await this.zip.text(path));
+      const body = doc.body || doc.getElementsByTagName('body')[0] || doc.documentElement;
+      for (const node of Array.from(body.childNodes)) root.appendChild(document.importNode(node, true));
+    }
 
     for (const tag of STRIP_TAGS) root.querySelectorAll(tag).forEach(el => el.remove());
 
@@ -438,7 +558,7 @@ class EpubBook {
           el.setAttribute('rel', 'noopener noreferrer');
         } else {
           const [p, frag] = resolveHref(path, href);
-          const si = this.spineIndexOf(p);
+          const si = this.spineIndexOf(p, frag);
           el.removeAttribute('href');
           if (si >= 0) {
             el.setAttribute('href', '#');

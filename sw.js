@@ -4,7 +4,7 @@
 //
 // Change VERSION whenever any of FILES change. Open pages then show a
 // "new version" bar, and the new files are used once it's tapped.
-const VERSION = '2026-11-18c';
+const VERSION = '2026-12-26a';
 const CACHE = 'epub-reader-' + VERSION;
 // Holds a book shared from another Android app until the page picks it up.
 // (Its name doesn't start with "epub-reader-", so updates don't delete it.)
