@@ -62,6 +62,26 @@ function parseXml(text, type = 'application/xhtml+xml') {
   return doc;
 }
 
+// The book's own stylesheets aren't used, but some books (Google Docs exports,
+// for one) only mark italics and bold with a class. Returns the simple class
+// rules that set either, in order, as [{tag, cls, italic, bold}].
+function emphasisRules(css) {
+  const rules = [];
+  for (const [, selectors, body] of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const style = /(?:^|;)\s*font-style\s*:\s*([a-z]+)/i.exec(body);
+    const weight = /(?:^|;)\s*font-weight\s*:\s*([a-z]+|\d+)/i.exec(body);
+    if (!style && !weight) continue;
+    const rule = {};
+    if (style) rule.italic = /^(italic|oblique)$/i.test(style[1]);
+    if (weight) rule.bold = /^bold(er)?$/i.test(weight[1]) || Number(weight[1]) >= 600;
+    for (const sel of selectors.split(';').pop().split(',')) {
+      const m = /^\s*(\w*)\.([\w-]+)\s*$/.exec(sel);
+      if (m) rules.push({ tag: m[1].toLowerCase(), cls: m[2], ...rule });
+    }
+  }
+  return rules;
+}
+
 function cleanText(s) {
   return (s || '').replace(/\s+/g, ' ').trim();
 }
@@ -158,6 +178,7 @@ class EpubBook {
     this._splitFiles = new Map(); // path -> {body, starts, ids}, for divided files
     this._htmlCache = new Map();
     this._imageUrls = new Map();
+    this._cssRules = new Map(); // stylesheet path -> promise of its emphasisRules
   }
 
   async _load() {
@@ -501,6 +522,20 @@ class EpubBook {
     return this._imageUrls.get(path);
   }
 
+  // Italic and bold class rules that apply to a chapter file, in order.
+  async _emphasisFor(doc, path) {
+    const rules = [];
+    for (const el of doc.querySelectorAll('style, link[rel~="stylesheet"][href]')) {
+      if (el.localName === 'style') { rules.push(...emphasisRules(el.textContent)); continue; }
+      const href = el.getAttribute('href').trim();
+      const [css] = resolveHref(path, href);
+      if (isExternal(href) || !this.zip.has(css)) continue;
+      if (!this._cssRules.has(css)) this._cssRules.set(css, this.zip.text(css).then(emphasisRules, () => []));
+      rules.push(...await this._cssRules.get(css));
+    }
+    return rules;
+  }
+
   // Returns sanitised HTML for spine item i. Element ids are prefixed with
   // "c<i>-" so chapters can be shown together without clashes, internal links
   // are rewritten to data-target="<spineIndex>#<id>", and each block element
@@ -513,20 +548,32 @@ class EpubBook {
   async _buildChapter(i) {
     const { path, section } = this.spine[i];
     const root = document.createElement('div');
+    let doc;
     if (section != null) {
       const { body, starts } = this._splitFiles.get(path);
-      const range = body.ownerDocument.createRange();
+      doc = body.ownerDocument;
+      const range = doc.createRange();
       range.selectNodeContents(body);
       if (starts[section]) range.setStartBefore(starts[section]);
       if (starts[section + 1]) range.setEndBefore(starts[section + 1]);
       root.appendChild(document.importNode(range.cloneContents(), true));
     } else {
-      const doc = parseXml(await this.zip.text(path));
+      doc = parseXml(await this.zip.text(path));
       const body = doc.body || doc.getElementsByTagName('body')[0] || doc.documentElement;
       for (const node of Array.from(body.childNodes)) root.appendChild(document.importNode(node, true));
     }
 
     for (const tag of STRIP_TAGS) root.querySelectorAll(tag).forEach(el => el.remove());
+
+    const emphasis = await this._emphasisFor(doc, path);
+    if (emphasis.length) {
+      for (const el of root.querySelectorAll('span[class],p[class],div[class],li[class],blockquote[class]')) {
+        const on = {};
+        for (const r of emphasis) if ((!r.tag || r.tag === el.localName) && el.classList.contains(r.cls)) Object.assign(on, r);
+        if (on.italic) el.classList.add('book-italic');
+        if (on.bold) el.classList.add('book-bold');
+      }
+    }
 
     const imageJobs = [];
     for (const el of root.querySelectorAll('*')) {
